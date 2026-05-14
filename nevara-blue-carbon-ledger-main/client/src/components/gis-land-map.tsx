@@ -1,0 +1,274 @@
+import { useEffect, useRef, useState, useCallback } from 'react';
+import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
+import 'leaflet-draw/dist/leaflet.draw.css';
+import 'leaflet-draw';
+import { Button } from '@/components/ui/button';
+import { MapPin, Trash2, Info, PenTool, Layers } from 'lucide-react';
+
+delete (L.Icon.Default.prototype as any)._getIconUrl;
+L.Icon.Default.mergeOptions({
+  iconRetinaUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-icon-2x.png',
+  iconUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-icon.png',
+  shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-shadow.png',
+});
+
+const MAP_LAYERS = {
+  satellite: {
+    url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+    attribution: 'Tiles &copy; Esri &mdash; Source: Esri, i-cubed, USDA, USGS, AEX, GeoEye, Getmapping, Aerogrid, IGN, IGP, UPR-EGP, and the GIS User Community',
+    maxZoom: 19,
+    subdomains: undefined as string | undefined,
+  },
+  standard: {
+    url: 'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png',
+    attribution: '&copy; OpenStreetMap &copy; CARTO',
+    subdomains: 'abcd' as string | undefined,
+    maxZoom: 20,
+  }
+};
+
+function createTileLayer(settings: typeof MAP_LAYERS[keyof typeof MAP_LAYERS]): L.TileLayer {
+  const opts: L.TileLayerOptions = {
+    attribution: settings.attribution,
+    maxZoom: settings.maxZoom,
+  };
+  if (settings.subdomains) {
+    opts.subdomains = settings.subdomains;
+  }
+  return L.tileLayer(settings.url, opts);
+}
+
+interface LatLng {
+  lat: number;
+  lng: number;
+}
+
+interface GISLandMapProps {
+  onBoundaryChange: (boundary: LatLng[], area: number) => void;
+  initialBoundary?: LatLng[];
+  readOnly?: boolean;
+  className?: string;
+}
+
+function calculatePolygonArea(coords: LatLng[]): number {
+  if (!Array.isArray(coords) || coords.length < 3) return 0;
+  
+  const toRadians = (deg: number) => (deg * Math.PI) / 180;
+  const earthRadius = 6371000;
+  
+  let total = 0;
+  const n = coords.length;
+  
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    const xi = toRadians(coords[i].lng);
+    const yi = toRadians(coords[i].lat);
+    const xj = toRadians(coords[j].lng);
+    const yj = toRadians(coords[j].lat);
+    
+    total += (xj - xi) * (2 + Math.sin(yi) + Math.sin(yj));
+  }
+  
+  const areaM2 = Math.abs((total * earthRadius * earthRadius) / 2);
+  const areaHectares = areaM2 / 10000;
+  
+  return Math.round(areaHectares * 100) / 100;
+}
+
+export default function GISLandMap({ onBoundaryChange, initialBoundary, readOnly = false, className = '' }: GISLandMapProps) {
+  const [boundary, setBoundary] = useState<LatLng[]>(initialBoundary || []);
+  const [area, setArea] = useState<number>(0);
+  const [isDrawing, setIsDrawing] = useState(false);
+  const [mapType, setMapType] = useState<'satellite' | 'standard'>('satellite');
+  const mapContainerRef = useRef<HTMLDivElement>(null);
+  const mapRef = useRef<L.Map | null>(null);
+  const tileLayerRef = useRef<L.TileLayer | null>(null);
+  const drawnLayerRef = useRef<L.FeatureGroup | null>(null);
+  const isInitializedRef = useRef(false);
+
+  useEffect(() => {
+    if (initialBoundary && Array.isArray(initialBoundary) && initialBoundary.length > 0) {
+      setBoundary(initialBoundary);
+      const calculatedArea = calculatePolygonArea(initialBoundary);
+      setArea(calculatedArea);
+    }
+  }, [initialBoundary]);
+
+  // Map Initialization
+  useEffect(() => {
+    if (!mapContainerRef.current || isInitializedRef.current) return;
+    isInitializedRef.current = true;
+
+    const map = L.map(mapContainerRef.current, {
+      center: [0, 0],
+      zoom: 2,
+      scrollWheelZoom: true,
+      preferCanvas: true, // Performance boost for GIS drawing
+    });
+
+    const baseLayer = createTileLayer(MAP_LAYERS[mapType]).addTo(map);
+
+    tileLayerRef.current = baseLayer;
+    const drawnItems = new L.FeatureGroup();
+    map.addLayer(drawnItems);
+    drawnLayerRef.current = drawnItems;
+    mapRef.current = map;
+
+    if (!readOnly) {
+      const drawControl = new (L.Control as any).Draw({
+        position: 'topright',
+        draw: {
+          polygon: {
+            allowIntersection: false,
+            drawError: {
+              color: '#e1e1e1',
+              message: '<strong>Error:</strong> Shape edges cannot cross!',
+            },
+            shapeOptions: {
+              color: '#10b981',
+              fillColor: '#10b981',
+              fillOpacity: 0.3,
+              weight: 2,
+            },
+          },
+          rectangle: false,
+          circle: false,
+          circlemarker: false,
+          marker: false,
+          polyline: false,
+        },
+        edit: false,
+      });
+      map.addControl(drawControl);
+
+      map.on((L as any).Draw.Event.CREATED, (e: any) => {
+        const layer = e.layer;
+        drawnItems.clearLayers();
+        drawnItems.addLayer(layer);
+
+        const latLngsRing = layer.getLatLngs()[0];
+        if (!latLngsRing) return;
+        
+        const latLngs = latLngsRing as L.LatLng[];
+        const coords = latLngs.map((ll: L.LatLng) => ({ lat: ll.lat, lng: ll.lng }));
+        
+        setBoundary(coords);
+        const calculatedArea = calculatePolygonArea(coords);
+        setArea(calculatedArea);
+        onBoundaryChange(coords, calculatedArea);
+        setIsDrawing(false);
+      });
+
+      map.on((L as any).Draw.Event.DRAWSTART, () => setIsDrawing(true));
+      map.on((L as any).Draw.Event.DRAWSTOP, () => setIsDrawing(false));
+    }
+
+    if (initialBoundary && Array.isArray(initialBoundary) && initialBoundary.length > 0) {
+      const latLngs = initialBoundary.map(p => [p?.lat, p?.lng] as [number, number]);
+      const polygon = L.polygon(latLngs, {
+        color: '#10b981',
+        fillColor: '#10b981',
+        fillOpacity: 0.3,
+        weight: 2,
+      });
+      drawnItems.addLayer(polygon);
+      
+      const bounds = L.latLngBounds(latLngs);
+      setTimeout(() => {
+        map.fitBounds(bounds, { padding: [50, 50] });
+      }, 100);
+    }
+
+    return () => {
+      map.remove();
+      mapRef.current = null;
+      isInitializedRef.current = false;
+    };
+  }, [readOnly, onBoundaryChange, initialBoundary]);
+
+  // Handle Layer Toggle
+  useEffect(() => {
+    if (mapRef.current && tileLayerRef.current) {
+      const map = mapRef.current;
+      map.removeLayer(tileLayerRef.current);
+      
+      const newLayer = createTileLayer(MAP_LAYERS[mapType]).addTo(map);
+      
+      tileLayerRef.current = newLayer;
+    }
+  }, [mapType]);
+
+  const clearBoundary = useCallback(() => {
+    if (drawnLayerRef.current) {
+      drawnLayerRef.current.clearLayers();
+    }
+    setBoundary([]);
+    setArea(0);
+    onBoundaryChange([], 0);
+  }, [onBoundaryChange]);
+
+  const toggleMapType = () => {
+    setMapType(prev => prev === 'satellite' ? 'standard' : 'satellite');
+  };
+
+  return (
+    <div className={`space-y-3 ${className}`}>
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-2 text-sm text-muted-foreground">
+          <MapPin className="w-4 h-4" />
+          <span>{readOnly ? 'Land boundary visualization' : 'Draw your land boundary on the map'}</span>
+        </div>
+        <div className="flex items-center gap-2">
+          <Button 
+            type="button" 
+            variant="outline" 
+            size="sm" 
+            onClick={toggleMapType}
+            className="shadow-sm"
+          >
+            <Layers className="w-4 h-4 mr-1 text-primary" />
+            {mapType === 'satellite' ? 'Map View' : 'Satellite'}
+          </Button>
+          {!readOnly && (boundary?.length ?? 0) > 0 && (
+            <Button type="button" variant="outline" size="sm" onClick={clearBoundary}>
+              <Trash2 className="w-4 h-4 mr-1 text-red-500" />
+              Clear
+            </Button>
+          )}
+        </div>
+      </div>
+
+      <div 
+        ref={mapContainerRef}
+        className="relative rounded-lg overflow-hidden border shadow-inner" 
+        style={{ height: '450px', width: '100%', zIndex: 0 }}
+      />
+
+      {area > 0 && (
+        <div className="bg-primary/10 border border-primary/20 rounded-lg p-4 backdrop-blur-sm">
+          <div className="flex items-center gap-2 mb-2">
+            <Info className="w-4 h-4 text-primary" />
+            <span className="font-semibold text-primary">Calculated Land Area</span>
+          </div>
+          <p className="text-2xl font-bold text-primary">{area.toLocaleString()} <span className="text-sm font-normal">hectares</span></p>
+          <p className="text-xs text-muted-foreground mt-1">
+            Area automatically calculated from GIS polygon boundaries
+          </p>
+        </div>
+      )}
+
+      {!readOnly && (boundary?.length ?? 0) === 0 && !isDrawing && (
+        <div className="bg-muted/50 border rounded-lg p-4 text-center border-dashed">
+          <div className="flex items-center justify-center gap-2 mb-2 text-primary">
+            <PenTool className="w-4 h-4" />
+            <span className="font-medium">Define Carbon Territory:</span>
+          </div>
+          <p className="text-sm text-muted-foreground">
+            Activate the polygon tool in the top-right corner to outline project boundaries.
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}
